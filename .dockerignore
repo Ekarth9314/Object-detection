@@ -1,0 +1,10 @@
+.venv*
+venv
+__pycache__
+.pytest_cache
+data
+.git
+*.mp4
+*.webm
+models/*.engine
+models/*.onnx

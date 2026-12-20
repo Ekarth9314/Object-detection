@@ -1,0 +1,12 @@
+# Install PyTorch first for your hardware, e.g. NVIDIA GPU:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+# or CPU only:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+ultralytics>=8.3
+opencv-python-headless>=4.9
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+numpy>=1.26
+imageio-ffmpeg>=0.5  # bundled ffmpeg for fast, browser-playable H.264 output
+lap>=0.5.12  # used by the ByteTrack tracker

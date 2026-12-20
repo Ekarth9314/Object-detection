@@ -1,0 +1,19 @@
+__pycache__/
+*.pyc
+.venv*/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# runtime data: event database and snapshots
+data/
+
+# large weights (yolov8n/s download automatically; publish custom weights as a release asset)
+models/*.pt
+models/*.engine
+models/*.onnx
+!models/README.md
+
+*.mp4
+*.webm
+.DS_Store
