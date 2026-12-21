@@ -19,7 +19,7 @@ class AlertManager:
         for a in sorted(alerts, key=lambda a: -LEVEL_RANK[a.level]):
             rank = LEVEL_RANK[a.level]
             prev = self._last.get(a.key)
-            cooldown = self.danger_cooldown_s if a.level == "danger" else self.cooldown_s
+            cooldown = a.cooldown_s or (self.danger_cooldown_s if a.level == "danger" else self.cooldown_s)
             if prev is None or now - prev[0] >= cooldown or rank > prev[1]:
                 self._last[a.key] = (now, rank)
                 out.append(a)

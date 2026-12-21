@@ -115,9 +115,11 @@ def test_fmt_m():
 def test_assist_warns_only_nearest_ahead():
     m = AssistMode()
     alerts = m.evaluate([det("person", 2.0, tid=1), det("chair", 1.0, tid=2), det("car", 30, tid=3)], 1280, 720)
-    msgs = [a.message for a in alerts]
-    assert msgs == ["Chair ahead, 1 metre."]
-    assert alerts[0].level == "danger"
+    warnings = [a for a in alerts if a.kind != "announce"]
+    assert [a.message for a in warnings] == ["Chair ahead, 1 metre."]
+    assert warnings[0].level == "danger"
+    # The person is announced calmly; the far-away car is not mentioned at all.
+    assert [a.message for a in alerts if a.kind == "announce"] == ["Person ahead, 2 metres."]
 
 
 def test_assist_side_and_approach():
@@ -209,3 +211,33 @@ def test_describe_filters_and_orders_by_distance():
     cam = Camera(focal_px=640, ref_width=1280)
     text, _ = describe(items, 1280, cam, depth)
     assert text.startswith("I see a chair at 12 o'clock, 1.5 metres; a stop sign at 11 o'clock, 6 metres")
+
+
+def test_assist_announces_new_objects_once():
+    m = AssistMode()
+    am = AlertManager()
+    dets = [det("chair", 3.0, side="left", tid=7)]
+    first = am.filter(m.evaluate(dets, 1280, 720), now=0)
+    assert [a.message for a in first] == ["Chair on your left, 3 metres."]
+    assert first[0].level == "info" and first[0].speak
+    assert am.filter(m.evaluate(dets, 1280, 720), now=10) == []  # still within the 20 s cooldown
+    assert len(am.filter(m.evaluate(dets, 1280, 720), now=21)) == 1
+
+
+def test_search_ranking_and_labels():
+    from visionguard.search import Track, VideoIndex, match_label, rank_tracks
+
+    q = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    same = np.array([0.9, 0.436, 0.0], dtype=np.float32)  # cos 0.9
+    other = np.array([0.5, 0.866, 0.0], dtype=np.float32)  # cos 0.5
+    tracks = {
+        1: Track(1, "person", 2.0, 8.0, embs=[same, other]),
+        2: Track(2, "person", 5.0, 9.0, embs=[other]),
+        3: Track(3, "car", 1.0, 3.0, embs=[same]),  # wrong type: excluded
+    }
+    res = rank_tracks(VideoIndex(10, 25, 4, tracks), q, "person")
+    assert [r["track_id"] for r in res] == [1, 2]
+    assert res[0]["match"] == "possible"  # mean of top embeddings (0.9, 0.5) = 0.7
+    assert res[1]["match"] == "weak"
+    assert match_label(0.85) == "strong"
+    assert match_label(0.85, z=1.0) == "possible"  # doesn't stand out in a busy scene

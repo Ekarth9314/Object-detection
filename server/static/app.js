@@ -39,6 +39,7 @@ const SEND_WIDTH = 640;
 init();
 
 async function init() {
+  initVoice();
   bindTabs();
   bindControls();
   try {
@@ -143,6 +144,8 @@ async function startCamera() {
   $("#stageEmpty").hidden = true;
   $("#stopBtn").disabled = false;
   state.ws?.send(JSON.stringify({ type: "reset" }));
+  const title = state.meta.modes.find((m) => m.name === state.mode)?.title || "";
+  speak(`${title} started.`, true);
   pump();
 }
 
@@ -286,14 +289,56 @@ function addFeed(list, level, message, when) {
   return li;
 }
 
+// ---- speech ---------------------------------------------------------------
+// Works around Chrome/Edge Web Speech bugs:
+//  * speak() right after cancel() is silently dropped -> wait a moment;
+//  * `speechSynthesis.speaking` can get stuck at true -> track our own deadline;
+//  * an utterance that gets garbage-collected never finishes -> keep a reference;
+//  * long sessions can leave the engine paused -> resume() periodically.
+const voice = { ready: false, pick: null, current: null, busyUntil: 0 };
+
+function initVoice() {
+  if (!("speechSynthesis" in window)) return voiceUnavailable("This browser has no speech support.");
+  const choose = () => {
+    const vs = speechSynthesis.getVoices();
+    if (!vs.length) return false;
+    voice.pick = vs.find((v) => v.lang.startsWith("en") && v.localService) || vs.find((v) => v.lang.startsWith("en")) || vs[0];
+    voice.ready = true;
+    return true;
+  };
+  if (!choose()) {
+    speechSynthesis.addEventListener("voiceschanged", choose);
+    setTimeout(() => { if (!voice.ready && !choose()) voiceUnavailable("No speech voices found. Use Chrome or Edge, or install a voice in Windows Settings → Time & language → Speech."); }, 3000);
+  }
+  setInterval(() => { if (speechSynthesis.paused) speechSynthesis.resume(); }, 5000);
+}
+
+function voiceUnavailable(msg) {
+  const el = $("#voiceWarn");
+  el.textContent = "🔇 " + msg;
+  el.hidden = false;
+}
+
 function speak(text, urgent = false) {
   if (!$("#voiceToggle").checked || !("speechSynthesis" in window)) return;
   const synth = window.speechSynthesis;
-  if (urgent) synth.cancel();
-  else if (synth.speaking || synth.pending) return; // never queue up stale messages
-  const u = new SpeechSynthesisUtterance(text);
-  u.rate = 1.1;
-  synth.speak(u);
+  const now = performance.now();
+  if (!urgent && now < voice.busyUntil) return; // never queue up stale messages
+  const say = () => {
+    const u = new SpeechSynthesisUtterance(text);
+    if (voice.pick) u.voice = voice.pick;
+    u.rate = 1.1;
+    u.onend = u.onerror = () => { if (voice.current === u) voice.busyUntil = 0; };
+    voice.current = u; // keep a reference so Chrome doesn't drop it
+    voice.busyUntil = performance.now() + 600 + text.length * 75;
+    synth.speak(u);
+  };
+  if (urgent || synth.speaking || synth.pending) {
+    synth.cancel();
+    setTimeout(say, 80);
+  } else {
+    say();
+  }
 }
 
 let audioCtx;
@@ -343,6 +388,7 @@ const LABELS = {
   alert_distance: "Warn when something is ahead within (m)",
   side_distance: "Warn about things beside you within (m)",
   approach_speed: "Announce objects approaching faster than (m/s)",
+  announce_distance: "Name objects you pass within (m, 0 = off)",
   max_people: "Max people allowed (0 = no limit)",
   ttc_danger: "Danger when time-to-collision under (s)",
   ttc_warning: "Warning when time-to-collision under (s)",
@@ -457,6 +503,7 @@ function bindControls() {
 
   bindImage();
   bindVideo();
+  bindSearch();
   $("#refreshEvents").onclick = loadEvents;
 }
 
@@ -609,5 +656,175 @@ async function loadEvents() {
     info.textContent = `${new Date(ev.ts * 1000).toLocaleString()} · ${ev.message}`;
     card.append(info);
     list.append(card);
+  }
+}
+
+// ------------------------------------------------------------------ CCTV subject search
+const search = { job: null, results: [], active: null, duration: 0 };
+
+function fmtTime(s) {
+  s = Math.max(0, s);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = Math.floor(s % 60);
+  return (h ? `${h}:${String(m).padStart(2, "0")}` : `${m}`) + `:${String(sec).padStart(2, "0")}`;
+}
+
+function bindSearch() {
+  const cctvProg = $("#cctvProgress");
+  const setProg = (p, text) => {
+    cctvProg.hidden = false;
+    cctvProg.querySelector(".bar").style.width = (p * 100).toFixed(1) + "%";
+    cctvProg.querySelector("span").textContent = text;
+  };
+
+  bindDrop($("#cctvDrop"), $("#cctvInput"), async (file) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    $("#searchView").hidden = true;
+    $("#cctvDrop").classList.remove("done");
+    $("#subjectDrop").setAttribute("aria-disabled", "true");
+    $("#subjectInput").disabled = true;
+    setProg(0, `Uploading ${file.name} (${(file.size / 1e6).toFixed(0)} MB)…`);
+    try {
+      const r = await fetch("/api/search/index", { method: "POST", body: fd });
+      const { job, detail } = await r.json();
+      if (!r.ok) throw new Error(detail);
+      let st;
+      do {
+        await new Promise((ok) => setTimeout(ok, 1000));
+        st = await (await fetch(`/api/search/${job}`)).json();
+        setProg(st.progress, `${st.status_text || "Indexing…"} ${(st.progress * 100).toFixed(0)}%`);
+      } while (st.status === "running");
+      if (st.status !== "done") throw new Error(st.error || "indexing failed");
+      search.job = job;
+      search.duration = st.summary.duration_s;
+      const by = Object.entries(st.summary.by_class).map(([c, n]) => `${n} ${c}${n > 1 ? "s" : ""}`).join(", ");
+      setProg(1, `Indexed ${fmtTime(st.summary.duration_s)} of footage: ${st.summary.tracks} tracked subjects (${by || "none"}).`);
+      $("#indexSummary").textContent = "Now upload a photo of who or what you're looking for.";
+      $("#cctvVideo").src = `/api/search/${job}/video`;
+      $("#cctvDrop").classList.add("done");
+      $("#subjectDrop").setAttribute("aria-disabled", "false");
+      $("#subjectInput").disabled = false;
+      $("#searchView").hidden = false;
+      renderResults([]);
+    } catch (e) {
+      setProg(0, "Failed: " + e.message);
+    }
+  });
+
+  bindDrop($("#subjectDrop"), $("#subjectInput"), async (file) => {
+    if (!search.job) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    $("#results").innerHTML = '<li class="muted">Searching…</li>';
+    try {
+      const r = await fetch(`/api/search/${search.job}/query`, { method: "POST", body: fd });
+      const res = await r.json();
+      if (!r.ok) throw new Error(res.detail);
+      $("#subjectBox").hidden = false;
+      $("#subjectThumb").src = res.subject.thumb;
+      $("#subjectInfo").textContent = res.subject.cls
+        ? `Detected a ${res.subject.cls} in your photo. Comparing it with every ${res.subject.cls} in the footage.`
+        : "No person or vehicle detected in the photo, so the whole image is used.";
+      renderResults(res.results);
+      const best = res.results.find((x) => x.match !== "weak");
+      if (best) selectResult(best, true);
+    } catch (e) {
+      $("#results").innerHTML = "";
+      addFeed($("#results"), "danger", "Search failed: " + e.message, "");
+    }
+  });
+
+  const v = $("#cctvVideo");
+  v.addEventListener("timeupdate", drawSearchOverlay);
+  v.addEventListener("seeked", drawSearchOverlay);
+  v.addEventListener("loadedmetadata", () => { search.duration = v.duration || search.duration; renderTimeline(); });
+  $("#timeline").addEventListener("click", (e) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    v.currentTime = ((e.clientX - r.left) / r.width) * search.duration;
+  });
+}
+
+function renderResults(results) {
+  search.results = results;
+  search.active = null;
+  const list = $("#results");
+  list.innerHTML = "";
+  if (!results.length) {
+    list.innerHTML = '<li class="muted">No matching subjects yet.</li>';
+  }
+  for (const r of results) {
+    const li = document.createElement("li");
+    li.className = "hit";
+    li.innerHTML = `<img alt=""><div><div><span class="t"></span><span class="badge"></span></div>
+      <div class="muted s"></div><div class="simbar"><div></div></div></div>`;
+    li.querySelector("img").src = r.thumb || "";
+    li.querySelector(".t").textContent = `${fmtTime(r.start)} – ${fmtTime(r.end)}`;
+    const b = li.querySelector(".badge");
+    b.textContent = r.match;
+    b.className = "badge " + r.match;
+    li.querySelector(".s").textContent = `${r.cls} · similarity ${(r.score * 100).toFixed(0)}%`;
+    li.querySelector(".simbar div").style.width = `${Math.max(0, r.score) * 100}%`;
+    li.onclick = () => selectResult(r, true);
+    r.el = li;
+    list.append(li);
+  }
+  renderTimeline();
+  drawSearchOverlay();
+}
+
+function renderTimeline() {
+  const tl = $("#timeline");
+  tl.innerHTML = '<div class="cursor"></div>';
+  const dur = search.duration || 1;
+  for (const r of search.results) {
+    if (r.match === "weak") continue;
+    const seg = document.createElement("div");
+    seg.className = "seg " + r.match + (search.active === r ? " active" : "");
+    seg.style.left = (r.start / dur) * 100 + "%";
+    seg.style.width = (Math.max(0.5, r.end - r.start) / dur) * 100 + "%";
+    seg.title = `${fmtTime(r.start)} – ${fmtTime(r.end)} (${r.match})`;
+    tl.append(seg);
+  }
+}
+
+function selectResult(r, play) {
+  search.active = r;
+  search.results.forEach((x) => x.el?.classList.toggle("active", x === r));
+  renderTimeline();
+  const v = $("#cctvVideo");
+  v.currentTime = r.start;
+  if (play) v.play().catch(() => {});
+}
+
+function drawSearchOverlay() {
+  const v = $("#cctvVideo"), c = $("#cctvOverlay");
+  const r = c.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  c.width = Math.round(r.width * dpr);
+  c.height = Math.round(r.height * dpr);
+  const g = c.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, r.width, r.height);
+  const cur = $("#timeline .cursor");
+  if (cur && search.duration) cur.style.left = (v.currentTime / search.duration) * 100 + "%";
+  const t = v.currentTime;
+  for (const res of search.results) {
+    if (res.match === "weak" && res !== search.active) continue;
+    if (t < res.start - 0.3 || t > res.end + 0.3) continue;
+    // nearest stored box in time
+    let best = null, bd = 1e9;
+    for (const b of res.boxes) { const d = Math.abs(b[0] - t); if (d < bd) { bd = d; best = b; } }
+    if (!best || bd > 1.0) continue;
+    const [, x1, y1, x2, y2] = best;
+    const color = res === search.active ? "#34d399" : "#fbbf24";
+    g.strokeStyle = color;
+    g.lineWidth = 3;
+    g.strokeRect(x1 * r.width, y1 * r.height, (x2 - x1) * r.width, (y2 - y1) * r.height);
+    g.fillStyle = color;
+    g.font = "600 13px system-ui";
+    const label = `match ${(res.score * 100).toFixed(0)}%`;
+    g.fillRect(x1 * r.width, y1 * r.height - 20, g.measureText(label).width + 10, 20);
+    g.fillStyle = "#0b0f14";
+    g.fillText(label, x1 * r.width + 5, y1 * r.height - 6);
   }
 }

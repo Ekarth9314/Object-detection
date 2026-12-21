@@ -9,8 +9,9 @@ VisionGuard combines **YOLO26** detection, **ByteTrack** tracking and **Depth An
 | **Vision Assist** | Blind and low-vision users | Spoken guidance: *"Chair ahead, 1 metre."* · *"Person approaching from your left."* A **"What's around me?"** button uses an open-vocabulary model (~4,600 object types) to describe the scene in clock positions: *"a stop sign at 11 o'clock, 9.5 metres"*. |
 | **Workplace Safety** | Factories, warehouses, sites | Draw restricted zones on the video; get alerts for intrusions, occupancy limits and missing PPE (with a PPE-trained model). Incidents are logged with snapshots. |
 | **Driver Assist** | Dashcams, cyclists | Time-to-collision warnings, tailgating and pedestrian-in-path alerts. Upload dashcam footage and get an annotated video plus an alert timeline. |
+| **CCTV Subject Search** | Security teams, investigators | Upload hours of footage once, then upload a **photo of a person, vehicle or bag** and get every time it appears, ranked, with a clickable timeline. Replaces scrubbing through recordings by hand. |
 
-![Video analysis in Driver Assist mode](docs/video-mode.jpg)
+![CCTV subject search: both appearances of the subject found and highlighted](docs/cctv-search.jpg)
 
 ## Highlights
 
@@ -19,6 +20,7 @@ VisionGuard combines **YOLO26** detection, **ByteTrack** tracking and **Depth An
 - **Metric depth estimation** (Depth Anything V2, indoor or outdoor variant per mode) gives a distance in metres for *every* object, including ones cut off by the frame edge. The old approach (pinhole model with a typical object height) badly misjudges a person sitting at a laptop, because only their head and shoulders are visible; it remains as a fallback when depth is off or on CPU. An in-app **calibration** step corrects the depth scale (or focal length) for your camera.
 - **Two detectors, each where it's best:** fast YOLO26n (80 classes) for live alerts, and YOLOE-26 prompt-free (~4,600 classes, filtered for confidence and non-object labels like "floor" or "clip art") on demand for scene descriptions.
 - **Alerts that don't nag:** keyed on *what and where* ("vehicle ahead", not tracker ID #17), with cooldowns and **instant escalation** from warning to danger. Speech never queues stale messages.
+- **CCTV subject search (re-identification):** the video is indexed once (YOLO26 detection, ByteTrack tracking, and DINOv2 appearance embeddings for a few crops per track), so each query is a fast similarity ranking (~0.2 s). One result per track gives time ranges, not single frames. A query photo of a person is only compared with people, and a car only with vehicles. Large uploads stream to disk, and a browser-playable H.264 preview is generated during indexing.
 - **Per-user sessions:** one shared GPU model, separate tracker, calibration and alert state per visitor.
 - **Hardware-aware precision:** at startup the server times FP32 vs FP16 and picks the faster one (see the benchmarks below for why).
 - **Fast video export:** H.264 through FFmpeg at ~3 ms/frame, 30× faster than OpenCV's VP8 writer and browser-playable.
@@ -35,6 +37,18 @@ Detector comparison on COCO128 (`scripts/compare_models.py`, GTX 1650, batch 1).
 | YOLO26s | 0.753 | 0.571 | 33.0 | 10.0 |
 
 YOLO26n beats YOLOv8n on accuracy *and* speed with fewer parameters, so it's the default. Depth Anything V2 Metric Small adds ~45 ms/frame at 308 px; depth is refreshed every 2nd frame, giving **~19 FPS end-to-end** with depth on and ~40 FPS with it off.
+
+### Search accuracy check
+
+A test clip with known ground truth (7 appearances of 6 people; subject A appears twice, the second time mirrored and walking the other way, with sensor noise and H.264 compression) was searched using a *different, brightened and re-cropped* photo of A:
+
+| Track | True subject? | Similarity | Label |
+|---|---|---:|---|
+| 0:02 – 0:07 | ✅ A | 0.85 | strong |
+| 0:22 – 0:27 | ✅ A (mirrored) | 0.83 | strong |
+| best other person | ❌ | 0.59 | weak |
+
+Both appearances ranked first and second, with a clear gap to everyone else. This is one synthetic clip, not a benchmark: real CCTV (low resolution, top-down angles, uniforms, night IR) will be harder, and an evaluation on a public re-ID dataset (e.g. Market-1501) is on the roadmap.
 
 ## Benchmarks
 
@@ -99,7 +113,9 @@ Open http://localhost:8000. Browsers only allow camera access on `localhost` or 
 | `VG_DEPTH` | `auto` | depth model for distance: `auto` = on with a GPU, `1` = always, `0` = off (size-based) |
 | `VG_SAVE_SNAPSHOTS` | `1` | save snapshots for Safety-mode danger events |
 | `VG_MAX_UPLOAD_MB` | `100` | upload size limit |
-| `VG_MAX_VIDEO_SECONDS` | `120` | longest video section processed |
+| `VG_MAX_VIDEO_SECONDS` | `120` | longest video section processed (Video tab) |
+| `VG_SEARCH_MAX_MINUTES` | `60` | longest CCTV footage indexed for search |
+| `VG_SEARCH_MAX_UPLOAD_MB` | `2000` | CCTV upload size limit |
 
 ### Docker
 
@@ -113,7 +129,7 @@ The image is CPU-only and runs as a non-root user on port 7860, so it deploys to
 ## Tests
 
 ```bash
-pytest -q        # 22 tests: geometry, tracking, alerts, all three modes, depth and descriptions
+pytest -q        # 24 tests: geometry, tracking, alerts, all modes, depth, descriptions, search ranking
 ```
 
 CI (GitHub Actions) runs the linter and tests on every push.
@@ -121,6 +137,7 @@ CI (GitHub Actions) runs the linter and tests on every push.
 ## Limitations and roadmap
 
 - Distance comes from a single camera, so it's an **estimate**. Accuracy hasn't been measured against ground truth yet; next step is a tape-measure evaluation at 1–10 m, comparing depth-model and size-based distances before and after calibration.
+- CCTV search matches on appearance: someone who changes clothes between sightings won't be matched. Search by text description ("man in a red jacket") is a natural next step.
 - PPE alerts need a PPE-trained model in `models/`; the bundled `best.pt` is a single-class vehicle detector.
 - TensorRT export is supported by the benchmark script but not yet wired into the server.
 - **Not a certified safety device.** Use it as an aid, never as the only safeguard.

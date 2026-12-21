@@ -40,6 +40,7 @@ class Alert:
     key: str  # de-duplication key for cooldowns
     speak: bool = True
     track_id: int | None = None
+    cooldown_s: float | None = None  # overrides the AlertManager default for this alert
 
 
 @dataclass

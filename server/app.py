@@ -16,8 +16,12 @@ import time
 import uuid
 from pathlib import Path
 
-import cv2
-import numpy as np
+# Hugging Face's Xet transfer backend can stall at 0 bytes on some networks;
+# plain HTTPS downloads are reliable everywhere. Override by setting the variable.
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -30,6 +34,7 @@ from visionguard.describe import DESCRIBER_MODEL
 from visionguard.engine import MODELS_DIR, Detector, Session
 from visionguard.geometry import calibrate_focal
 from visionguard.modes import MODES
+from visionguard.search import EMBED_MODEL, Embedder, build_index, query_crop, rank_tracks
 
 from .events import SNAP_DIR, EventLog
 from .video import VideoSink
@@ -43,6 +48,15 @@ MAX_VIDEO_SECONDS = int(os.getenv("VG_MAX_VIDEO_SECONDS", "120"))
 SAVE_SNAPSHOTS = os.getenv("VG_SAVE_SNAPSHOTS", "1") == "1"
 
 app = FastAPI(title="VisionGuard", version=__version__)
+
+
+@app.middleware("http")
+async def _revalidate_ui(request, call_next):
+    """Make browsers re-check the UI files, so an update never runs with stale JS/CSS."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 events = EventLog()
 
 # ------------------------------------------------------------------ models
@@ -290,6 +304,117 @@ def job_video(job_id: str):
     path = JOB_DIR / job["output"]
     media = "video/webm" if path.suffix == ".webm" else "video/mp4"
     return FileResponse(path, media_type=media, filename=f"visionguard_{job_id}{path.suffix}")
+
+
+# ------------------------------------------------------------------ CCTV subject search
+MAX_SEARCH_MINUTES = float(os.getenv("VG_SEARCH_MAX_MINUTES", "60"))
+MAX_SEARCH_UPLOAD_MB = int(os.getenv("VG_SEARCH_MAX_UPLOAD_MB", "2000"))
+_search_jobs: dict[str, dict] = {}
+_embedder: Embedder | None = None
+_emb_lock = threading.Lock()
+
+
+def get_embedder() -> Embedder:
+    global _embedder
+    with _emb_lock:
+        if _embedder is None:
+            log.info("loading appearance embedder %s", EMBED_MODEL)
+            _embedder = Embedder()
+        return _embedder
+
+
+def _run_index_job(job_id: str, src: Path, sample_fps: float) -> None:
+    job = _search_jobs[job_id]
+    try:
+        cap = cv2.VideoCapture(str(src))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25
+        w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        cap.release()
+        scale = min(1.0, 960 / max(w, 1))
+        every = max(1, round(fps / 12))  # preview at ~12 fps keeps files small
+        sink = VideoSink(JOB_DIR / f"search_{job_id}", fps / every, int(w * scale) // 2 * 2, int(h * scale) // 2 * 2)
+        job["status_text"] = "Loading models…"
+        det, emb = get_detector(), get_embedder()
+        job["status_text"] = "Indexing…"
+        index = build_index(
+            str(src), det, emb, sample_fps=sample_fps, max_seconds=MAX_SEARCH_MINUTES * 60,
+            preview_sink=sink, preview_every=every,
+            progress=lambda p: job.update(progress=round(min(p, 0.99), 3)),
+        )
+        sink.close()
+        index.preview = str(sink.path)
+        job.update(status="done", progress=1.0, index=index, summary=index.summary())
+    except Exception as e:
+        log.exception("index job failed")
+        job.update(status="error", error=str(e))
+    finally:
+        src.unlink(missing_ok=True)
+
+
+@app.post("/api/search/index")
+async def search_index(file: UploadFile = File(...), sample_fps: float = Query(4.0, ge=1, le=15)):
+    """Upload CCTV footage to index it for subject search (runs in the background)."""
+    # Keep memory bounded: drop the oldest finished indexes.
+    done = sorted((j for j in _search_jobs.values() if j["status"] != "running"), key=lambda j: j["created"])
+    for j in done[:-4]:
+        _search_jobs.pop(j["id"], None)
+    job_id = uuid.uuid4().hex[:12]
+    src = JOB_DIR / f"{job_id}_cctv{Path(file.filename or 'x.mp4').suffix[:8]}"
+    # Stream to disk: CCTV exports are often several hundred MB.
+    size = 0
+    with open(src, "wb") as f:
+        while chunk := await file.read(4 * 1024 * 1024):
+            size += len(chunk)
+            if size > MAX_SEARCH_UPLOAD_MB * 1024 * 1024:
+                f.close()
+                src.unlink(missing_ok=True)
+                raise HTTPException(413, f"video larger than {MAX_SEARCH_UPLOAD_MB} MB")
+            f.write(chunk)
+    _search_jobs[job_id] = {"id": job_id, "status": "running", "progress": 0.0, "created": time.time(),
+                            "status_text": "Starting…"}
+    threading.Thread(target=_run_index_job, args=(job_id, src, sample_fps), daemon=True).start()
+    return {"job": job_id}
+
+
+def _search_job(job_id: str, ready: bool = True) -> dict:
+    job = _search_jobs.get(job_id)
+    if not job:
+        raise HTTPException(404, "no such search index (it may have expired)")
+    if ready and job["status"] != "done":
+        raise HTTPException(409, "index not ready")
+    return job
+
+
+@app.get("/api/search/{job_id}")
+def search_status(job_id: str):
+    job = _search_job(job_id, ready=False)
+    return {k: v for k, v in job.items() if k != "index"}
+
+
+@app.get("/api/search/{job_id}/video")
+def search_video(job_id: str):
+    path = Path(_search_job(job_id)["index"].preview)
+    return FileResponse(path, media_type="video/mp4")
+
+
+@app.post("/api/search/{job_id}/query")
+async def search_query(job_id: str, file: UploadFile = File(...), same_type_only: bool = True):
+    """Find a subject (photo of a person, vehicle or bag) in an indexed video."""
+    index = _search_job(job_id)["index"]
+    img = _decode_image(await _read_limited(file))
+    det, emb = get_detector(), get_embedder()
+    crop, cls = await asyncio.to_thread(query_crop, img, det)
+    q = (await asyncio.to_thread(emb.embed, [crop], True))[0]
+    results = rank_tracks(index, q, cls if same_type_only else None)
+    for r in results:
+        thumb = index.tracks[r["track_id"]].thumb
+        r["thumb"] = "data:image/jpeg;base64," + base64.b64encode(thumb).decode() if thumb else None
+    ok, buf = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return {
+        "subject": {"cls": cls, "thumb": "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()},
+        "results": results,
+        "summary": index.summary(),
+    }
 
 
 # ------------------------------------------------------------------ events

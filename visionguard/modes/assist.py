@@ -16,7 +16,9 @@ class AssistMode(Mode):
         "alert_distance": 2.5,  # metres: warn about anything ahead closer than this
         "side_distance": 1.5,  # metres: warn about things to the side closer than this
         "approach_speed": 0.8,  # m/s: announce things moving toward the user faster than this
+        "announce_distance": 4.0,  # metres: name newly seen objects within this range (0 = off)
     }
+    ANNOUNCE_COOLDOWN_S = 20.0
 
     def evaluate(self, dets, width, height):
         p = self.params
@@ -48,6 +50,18 @@ class AssistMode(Mode):
                     Alert("danger", "approaching", f"{d.cls.capitalize()} approaching {where}.",
                           key=f"approach:{d.side}", track_id=d.track_id)
                 )
+
+        # Calm, low-priority announcements so the user knows what is around them,
+        # not only when something is about to be walked into. Each object type and
+        # direction is announced at most once per ANNOUNCE_COOLDOWN_S.
+        if p["announce_distance"] > 0:
+            for d in sorted(obstacles, key=lambda d: d.distance_m):
+                if d.flagged or d.distance_m >= p["announce_distance"]:
+                    continue
+                where = "ahead" if d.side == "ahead" else f"on your {d.side}"
+                alerts.append(Alert("info", "announce", f"{d.cls.capitalize()} {where}, {fmt_m(d.distance_m)}.",
+                                    key=f"announce:{d.cls}:{d.side}", track_id=d.track_id,
+                                    cooldown_s=self.ANNOUNCE_COOLDOWN_S))
         return alerts
 
     def summarize(self, dets: list[Detection]) -> str:
