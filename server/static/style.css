@@ -31,6 +31,14 @@ a { color: var(--accent); }
 .tab { background: none; border: 0; padding: 8px 14px; border-radius: 8px; color: var(--muted); cursor: pointer; }
 .tab:hover { color: var(--text); background: var(--panel); }
 .tab.active { color: var(--text); background: var(--panel-2); }
+.tab-sep { width: 1px; align-self: stretch; margin: 6px 6px; background: var(--line); }
+.tab-tool { color: var(--accent); }
+.tab-tool.active { color: var(--accent); background: rgba(52,211,153,.12); }
+.page-head { margin: 4px 0 18px; }
+.page-head h1 { margin: 0 0 4px; font-size: 24px; }
+.page-head p { margin: 0; }
+/* Mode cards only matter for the detection tabs. */
+body[data-tab="search"] .modes, body[data-tab="events"] .modes { display: none; }
 .status { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .status.ok .dot { background: var(--accent); box-shadow: 0 0 8px var(--accent); }

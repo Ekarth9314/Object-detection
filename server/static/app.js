@@ -52,6 +52,7 @@ async function init() {
   renderModels();
   renderParams();
   renderCalClasses();
+  document.querySelector(`.tab[data-tab="${location.hash.slice(1)}"]`)?.click();
   $("#conf").value = state.conf;
   $("#confOut").textContent = Number(state.conf).toFixed(2);
   connect();
@@ -538,7 +539,9 @@ function bindTabs() {
     t.onclick = () => {
       document.querySelectorAll(".tab").forEach((x) => { x.classList.toggle("active", x === t); x.setAttribute("aria-selected", x === t); });
       document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + t.dataset.tab));
+      document.body.dataset.tab = t.dataset.tab;
       if (t.dataset.tab === "events") loadEvents();
+      history.replaceState(null, "", "#" + t.dataset.tab);
     };
   });
 }
