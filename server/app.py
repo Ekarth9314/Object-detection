@@ -25,6 +25,8 @@ from fastapi.staticfiles import StaticFiles
 from visionguard import __version__
 from visionguard.annotate import draw
 from visionguard.config import DEFAULT_MODEL, KNOWN_HEIGHTS_M
+from visionguard.depth import DepthEstimator, box_depth
+from visionguard.describe import DESCRIBER_MODEL
 from visionguard.engine import MODELS_DIR, Detector, Session
 from visionguard.geometry import calibrate_focal
 from visionguard.modes import MODES
@@ -64,19 +66,90 @@ def get_detector(name: str | None = None) -> Detector:
         return _detectors[name]
 
 
+def get_describer() -> Detector:
+    """Open-vocabulary model for 'What's around me?' (loaded on first use)."""
+    return get_detector(DESCRIBER_MODEL)
+
+
+# Depth: "auto" = on when a GPU is present (it is too slow on most CPUs for live use).
+_depth: dict[str, DepthEstimator | None] = {}
+_depth_lock = threading.Lock()
+
+
+def depth_enabled() -> bool:
+    flag = os.getenv("VG_DEPTH", "auto").lower()
+    if flag in ("0", "false", "off"):
+        return False
+    if flag == "auto":
+        import torch
+
+        return torch.cuda.is_available()
+    return True
+
+
+_depth_loading: set[str] = set()
+
+
+def _load_depth(scene: str) -> None:
+    try:
+        log.info("loading %s depth model", scene)
+        model = DepthEstimator(scene)
+        log.info("%s depth model ready", scene)
+    except Exception as e:  # missing transformers, no network, etc.
+        log.warning("%s depth model unavailable (%s)", scene, e)
+        model = None
+    with _depth_lock:
+        _depth[scene] = model
+        _depth_loading.discard(scene)
+
+
+def get_depth(mode: str, wait: bool = False) -> DepthEstimator | None:
+    """Indoor depth model for Assist/Safety, outdoor for Driver. None if disabled or unavailable.
+
+    Models load in a background thread so a slow download never blocks requests;
+    until the outdoor model is ready, the indoor one stands in for it.
+    """
+    if not depth_enabled():
+        return None
+    scene = "outdoor" if mode == "driver" else "indoor"
+    if wait:
+        with _depth_lock:
+            need = scene not in _depth and scene not in _depth_loading
+            if need:
+                _depth_loading.add(scene)
+        if need:
+            _load_depth(scene)
+    with _depth_lock:
+        if scene not in _depth and scene not in _depth_loading:
+            _depth_loading.add(scene)
+            threading.Thread(target=_load_depth, args=(scene,), daemon=True).start()
+        model = _depth.get(scene)
+        return model if model is not None or scene == "indoor" else _depth.get("indoor")
+
+
+def new_session(mode: str = "assist", model: str | None = None, confidence: float = 0.35,
+                use_depth: bool = True) -> Session:
+    return Session(get_detector(model), mode=mode, confidence=confidence,
+                   depth=get_depth(mode) if use_depth else None)
+
+
 @app.on_event("startup")
 def _warm() -> None:
     d = get_detector()
     log.info("model %s ready on %s (precision %s, timings %s)", d.model_name, d.device,
              "fp16" if d.half else "fp32", {k: round(v, 1) for k, v in d.timings_ms.items()})
+    dep = get_depth("assist", wait=True)  # indoor model is the default; load it before serving
+    log.info("distance method: %s", f"depth model ({dep.scene})" if dep else "object size")
 
 
 # ------------------------------------------------------------------ REST
 @app.get("/api/health")
 def health():
     d = get_detector()
+    dep = get_depth("assist")
     return {"status": "ok", "version": __version__, "model": d.model_name, "device": d.device,
-            "precision": "fp16" if d.half else "fp32"}
+            "precision": "fp16" if d.half else "fp32",
+            "distance": f"depth ({dep.scene})" if dep else "object size"}
 
 
 @app.get("/api/meta")
@@ -89,6 +162,7 @@ def meta():
         "models": available_models(),
         "default_model": os.getenv("VG_MODEL", DEFAULT_MODEL),
         "calibration_classes": KNOWN_HEIGHTS_M,
+        "depth_available": get_depth("assist") is not None,
     }
 
 
@@ -118,9 +192,11 @@ async def detect_image(
     if mode not in MODES:
         raise HTTPException(400, f"mode must be one of {list(MODES)}")
     img = _decode_image(await _read_limited(file))
-    sess = Session(get_detector(model), mode=mode, confidence=confidence)
+    sess = await asyncio.to_thread(new_session, mode, model, confidence)
     result = await asyncio.to_thread(sess.process, img)
     out = result.to_dict()
+    if mode == "assist":
+        out["description"] = await asyncio.to_thread(sess.describe_scene, get_describer())
     if annotate:
         ok, buf = cv2.imencode(".jpg", draw(img, result), [cv2.IMWRITE_JPEG_QUALITY, 85])
         out["image"] = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode()
@@ -149,7 +225,7 @@ def _run_video_job(job_id: str, src: Path, mode: str, confidence: float, model: 
         ow, oh = int(w * scale) // 2 * 2, int(h * scale) // 2 * 2
         writer = VideoSink(JOB_DIR / job_id, fps, ow, oh)
 
-        sess = Session(get_detector(model), mode=mode, confidence=confidence)
+        sess = new_session(mode, model, confidence)
         timeline: list[dict] = []
         counts: dict[str, int] = {}
         i = 0
@@ -246,12 +322,14 @@ async def live(ws: WebSocket):
     """
     await ws.accept()
     sid = ws.query_params.get("session") or uuid.uuid4().hex
-    sess = Session(await asyncio.to_thread(get_detector))
+    sess = await asyncio.to_thread(new_session)
+    use_depth = True
     pending_calibration: dict | None = None
     last = time.perf_counter()
     fps = 0.0
     await ws.send_json({"type": "hello", "session": sid, "device": sess.detector.device,
-                        "model": sess.detector.model_name})
+                        "model": sess.detector.model_name,
+                        "distance": f"depth ({sess.depth.scene})" if sess.depth else "object size"})
     try:
         while True:
             msg = await ws.receive()
@@ -262,19 +340,21 @@ async def live(ws: WebSocket):
                 kind = cmd.get("type")
                 if kind == "config":
                     if cmd.get("model") and cmd["model"] != sess.detector.model_name:
-                        det = await asyncio.to_thread(get_detector, cmd["model"])
-                        cam = sess.camera
-                        sess = Session(det, mode=sess.mode_name, confidence=sess.confidence)
-                        sess.camera = cam
+                        cam, scale = sess.camera, sess.depth_scale
+                        sess = await asyncio.to_thread(new_session, sess.mode_name, cmd["model"], sess.confidence)
+                        sess.camera, sess.depth_scale = cam, scale
                     if cmd.get("mode"):
                         sess.set_mode(cmd["mode"])
+                    if "use_depth" in cmd:
+                        use_depth = bool(cmd["use_depth"])
+                    sess.depth = await asyncio.to_thread(get_depth, sess.mode_name) if use_depth else None
                     if cmd.get("confidence") is not None:
                         sess.confidence = float(min(0.95, max(0.05, cmd["confidence"])))
                     cal = cmd.get("calibration") or {}
                     if cal.get("focal_px") and cal.get("ref_width") and (
                         sess.camera is None or sess.camera.focal_px != float(cal["focal_px"])
                     ):
-                        sess.calibrate(float(cal["focal_px"]), int(cal["ref_width"]))
+                        sess.calibrate(float(cal["focal_px"]), int(cal["ref_width"]), cal.get("depth_scale"))
                     for mname, params in (cmd.get("params") or {}).items():
                         if mname in sess.modes:
                             sess.modes[mname].update_params(**params)
@@ -284,6 +364,9 @@ async def live(ws: WebSocket):
                     pending_calibration = cmd
                 elif kind == "reset":
                     sess.reset()
+                elif kind == "describe":
+                    desc = await asyncio.to_thread(sess.describe_scene, get_describer())
+                    await ws.send_json({"type": "description", **desc})
                 continue
 
             data = msg.get("bytes")
@@ -292,6 +375,8 @@ async def live(ws: WebSocket):
             frame = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
             if frame is None:
                 continue
+            if use_depth:  # cheap lookup; picks up a model that finished loading in the background
+                sess.depth = get_depth(sess.mode_name)
             res = await asyncio.to_thread(sess.process, frame)
 
             if pending_calibration is not None:
@@ -323,15 +408,28 @@ def _calibrate(sess: Session, res, frame, cmd) -> dict:
     cls = cmd.get("cls", "person")
     dist = float(cmd.get("distance_m", 0))
     real_h = float(cmd.get("height_m") or KNOWN_HEIGHTS_M.get(cls, 0))
-    cands = [d for d in res.detections if d.cls == cls and not d.truncated]
+    with_depth = sess.last_depth is not None
+    # With a depth model the object may be partly visible; without one we need its full height.
+    cands = [d for d in res.detections if d.cls == cls and (with_depth or not d.truncated)]
     if not cands or dist <= 0 or real_h <= 0:
+        need = "" if with_depth else "fully "
         return {"type": "calibrated", "ok": False,
-                "error": f"No fully visible {cls} found. Make sure the whole {cls} is in frame."}
-    target = max(cands, key=lambda d: d.box[3] - d.box[1])
-    px = target.box[3] - target.box[1]
-    focal = calibrate_focal(px, dist, real_h)
-    sess.calibrate(focal, frame.shape[1])
-    return {"type": "calibrated", "ok": True, "focal_px": round(focal, 1), "ref_width": frame.shape[1]}
+                "error": f"No {need}visible {cls} found. Make sure the {cls} is in frame."}
+    target = max(cands, key=lambda d: (d.box[2] - d.box[0]) * (d.box[3] - d.box[1]))
+    focal = sess.camera.focal_px if sess.camera else None
+    if not target.truncated:
+        focal = calibrate_focal(target.box[3] - target.box[1], dist, real_h)
+    scale = None
+    if with_depth and (raw := box_depth(sess.last_depth, target.box)):
+        scale = dist / raw
+        if not 0.3 < scale < 3.0:
+            return {"type": "calibrated", "ok": False,
+                    "error": f"The depth model measured {raw:.1f} m; that is too far from {dist} m. "
+                             f"Check the distance and that the {cls} is the largest one in view."}
+    ref_w = sess.camera.ref_width if sess.camera and target.truncated else frame.shape[1]
+    sess.calibrate(focal or sess.camera.focal_px, ref_w, scale)
+    return {"type": "calibrated", "ok": True, "focal_px": round(focal or sess.camera.focal_px, 1),
+            "ref_width": ref_w, "depth_scale": round(scale, 3) if scale else None}
 
 
 # ------------------------------------------------------------------ static UI

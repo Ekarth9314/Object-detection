@@ -41,11 +41,20 @@ KNOWN_HEIGHTS_M: dict[str, float] = {
 # Classes relevant to each mode (COCO names).
 VEHICLE_CLASSES = {"car", "truck", "bus", "motorcycle", "bicycle", "vehicle"}
 ROAD_USER_CLASSES = VEHICLE_CLASSES | {"person", "dog"}
-OBSTACLE_CLASSES = set(KNOWN_HEIGHTS_M) - {"cell phone", "book", "cup", "laptop", "tv"}
+# Small or hand-held things that are never worth announcing as obstacles.
+NON_OBSTACLE_CLASSES = {
+    "cell phone", "book", "cup", "laptop", "tv", "remote", "mouse", "keyboard", "fork", "knife", "spoon",
+    "toothbrush", "scissors", "hair drier", "wine glass", "bowl", "banana", "apple", "sandwich", "orange",
+    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "tie", "frisbee", "sports ball", "kite",
+}
+
+
+def is_obstacle(cls: str) -> bool:
+    return cls.lower() not in NON_OBSTACLE_CLASSES
 
 # Typical webcam horizontal field of view, used when the camera is not calibrated.
 DEFAULT_HFOV_DEG = 70.0
 
 DEFAULT_CONFIDENCE = 0.35
 DEFAULT_IMGSZ = 640
-DEFAULT_MODEL = "yolov8n.pt"
+DEFAULT_MODEL = "yolo26n.pt"  # newest generation; more accurate and faster than yolov8n

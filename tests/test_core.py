@@ -174,3 +174,38 @@ def test_safety_groups_people_per_zone():
     m = SafetyMode(zones=[{"name": "Bay", "points": [[0, 0], [1, 0], [1, 1], [0, 1]]}])
     alerts = m.evaluate([det("person", tid=1), det("person", tid=2)], 1280, 720)
     assert [a.message for a in alerts] == ["2 people in Bay."]
+
+
+# ---------------------------------------------------------------- depth & descriptions
+np = pytest.importorskip("numpy")
+
+
+def test_box_depth_ignores_background():
+    from visionguard.depth import box_depth
+
+    depth = np.full((100, 100), 9.0, dtype=np.float32)  # far background
+    depth[20:80, 30:70] = 2.0  # object at 2 m
+    # Box is a bit larger than the object, so its edges include background.
+    assert box_depth(depth, (25, 15, 75, 85)) == pytest.approx(2.0)
+    assert box_depth(depth, (0, 0, 1, 1)) is None  # too small
+
+
+def test_describe_filters_and_orders_by_distance():
+    from types import SimpleNamespace
+
+    from visionguard.describe import describe, filter_items
+
+    names = {0: "chair", 1: "floor", 2: "stop sign"}
+    boxes = SimpleNamespace(
+        cls=np.array([0, 1, 2, 0]),
+        conf=np.array([0.9, 0.95, 0.8, 0.2]),  # last chair is low confidence
+        xyxy=np.array([[600, 300, 700, 500], [0, 400, 1280, 720], [100, 100, 160, 160], [10, 10, 60, 60]]),
+    )
+    items = filter_items(names, boxes, (720, 1280))
+    assert [i["label"] for i in items] == ["chair", "stop sign"]  # floor and weak chair dropped
+
+    depth = np.full((720, 1280), 6.0, dtype=np.float32)
+    depth[300:500, 600:700] = 1.5
+    cam = Camera(focal_px=640, ref_width=1280)
+    text, _ = describe(items, 1280, cam, depth)
+    assert text.startswith("I see a chair at 12 o'clock, 1.5 metres; a stop sign at 11 o'clock, 6 metres")

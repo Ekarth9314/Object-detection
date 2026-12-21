@@ -2,11 +2,11 @@
 
 **Real-time object detection that tells you what matters: what's there, how far away, which side, and whether it's coming at you.**
 
-VisionGuard turns a YOLOv8 detector into a product with three modes:
+VisionGuard combines **YOLO26** detection, **ByteTrack** tracking and **Depth Anything V2** metric depth into a product with three modes:
 
 | Mode | For | What it does |
 |---|---|---|
-| **Vision Assist** | Blind and low-vision users | Spoken guidance: *"Chair ahead, 1 metre."* · *"Person approaching from your left."* A **"What's around me?"** button describes the scene in clock positions. |
+| **Vision Assist** | Blind and low-vision users | Spoken guidance: *"Chair ahead, 1 metre."* · *"Person approaching from your left."* A **"What's around me?"** button uses an open-vocabulary model (~4,600 object types) to describe the scene in clock positions: *"a stop sign at 11 o'clock, 9.5 metres"*. |
 | **Workplace Safety** | Factories, warehouses, sites | Draw restricted zones on the video; get alerts for intrusions, occupancy limits and missing PPE (with a PPE-trained model). Incidents are logged with snapshots. |
 | **Driver Assist** | Dashcams, cyclists | Time-to-collision warnings, tailgating and pedestrian-in-path alerts. Upload dashcam footage and get an annotated video plus an alert timeline. |
 
@@ -16,11 +16,25 @@ VisionGuard turns a YOLOv8 detector into a product with three modes:
 
 - **Browser camera, server GPU.** The web app captures the visitor's own camera and streams JPEG frames over a WebSocket; only JSON comes back and boxes are drawn client-side. It works on phones, and it can be deployed (unlike `cv2.VideoCapture(0)`, which reads the *server's* camera).
 - **Multi-object tracking (ByteTrack)** gives every object a stable ID, so the app can measure **approach speed** (least-squares slope over a 1 s window) and **time-to-collision**.
-- **Distance estimation** with a pinhole camera model, using object **height** (stable across viewing angles, unlike width). There's an in-app **calibration** step (stand a person at a known distance) and the calibration scales with stream resolution. Boxes cut off by the frame edge are marked as upper bounds (`<3.2m`).
+- **Metric depth estimation** (Depth Anything V2, indoor or outdoor variant per mode) gives a distance in metres for *every* object, including ones cut off by the frame edge. The old approach (pinhole model with a typical object height) badly misjudges a person sitting at a laptop, because only their head and shoulders are visible; it remains as a fallback when depth is off or on CPU. An in-app **calibration** step corrects the depth scale (or focal length) for your camera.
+- **Two detectors, each where it's best:** fast YOLO26n (80 classes) for live alerts, and YOLOE-26 prompt-free (~4,600 classes, filtered for confidence and non-object labels like "floor" or "clip art") on demand for scene descriptions.
 - **Alerts that don't nag:** keyed on *what and where* ("vehicle ahead", not tracker ID #17), with cooldowns and **instant escalation** from warning to danger. Speech never queues stale messages.
 - **Per-user sessions:** one shared GPU model, separate tracker, calibration and alert state per visitor.
 - **Hardware-aware precision:** at startup the server times FP32 vs FP16 and picks the faster one (see the benchmarks below for why).
 - **Fast video export:** H.264 through FFmpeg at ~3 ms/frame, 30× faster than OpenCV's VP8 writer and browser-playable.
+
+## Model choice
+
+Detector comparison on COCO128 (`scripts/compare_models.py`, GTX 1650, batch 1). COCO128 is a small sample drawn from COCO's training set, so treat this as a sanity check rather than an official benchmark:
+
+| Model | mAP50 | mAP50-95 | Inference (ms) | Params (M) |
+|---|---:|---:|---:|---:|
+| YOLOv8n | 0.605 | 0.450 | 21.6 | 3.2 |
+| **YOLO26n** (default) | **0.654** | **0.490** | **18.9** | **2.6** |
+| YOLOv8s | 0.766 | 0.590 | 38.0 | 11.2 |
+| YOLO26s | 0.753 | 0.571 | 33.0 | 10.0 |
+
+YOLO26n beats YOLOv8n on accuracy *and* speed with fewer parameters, so it's the default. Depth Anything V2 Metric Small adds ~45 ms/frame at 308 px; depth is refreshed every 2nd frame, giving **~19 FPS end-to-end** with depth on and ~40 FPS with it off.
 
 ## Benchmarks
 
@@ -81,7 +95,8 @@ Open http://localhost:8000. Browsers only allow camera access on `localhost` or 
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `VG_MODEL` | `yolov8n.pt` | default model (any `.pt` in `models/` is selectable in the UI) |
+| `VG_MODEL` | `yolo26n.pt` | default model (any `.pt` in `models/` is selectable in the UI) |
+| `VG_DEPTH` | `auto` | depth model for distance: `auto` = on with a GPU, `1` = always, `0` = off (size-based) |
 | `VG_SAVE_SNAPSHOTS` | `1` | save snapshots for Safety-mode danger events |
 | `VG_MAX_UPLOAD_MB` | `100` | upload size limit |
 | `VG_MAX_VIDEO_SECONDS` | `120` | longest video section processed |
@@ -98,14 +113,14 @@ The image is CPU-only and runs as a non-root user on port 7860, so it deploys to
 ## Tests
 
 ```bash
-pytest -q        # 20 tests: geometry, tracking, alert cooldowns, all three modes
+pytest -q        # 22 tests: geometry, tracking, alerts, all three modes, depth and descriptions
 ```
 
 CI (GitHub Actions) runs the linter and tests on every push.
 
 ## Limitations and roadmap
 
-- Distance comes from a single camera and assumes typical object heights, so it's an **estimate** and is less accurate for unusual sizes (children, small cars). Accuracy hasn't been measured against ground truth yet; next step is a tape-measure evaluation at 1–10 m, then fusing with a monocular depth model (Depth Anything V2).
+- Distance comes from a single camera, so it's an **estimate**. Accuracy hasn't been measured against ground truth yet; next step is a tape-measure evaluation at 1–10 m, comparing depth-model and size-based distances before and after calibration.
 - PPE alerts need a PPE-trained model in `models/`; the bundled `best.pt` is a single-class vehicle detector.
 - TensorRT export is supported by the benchmark script but not yet wired into the server.
 - **Not a certified safety device.** Use it as an aid, never as the only safeguard.

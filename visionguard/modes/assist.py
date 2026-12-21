@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ..config import OBSTACLE_CLASSES
+from ..config import is_obstacle
 from ..geometry import bearing_to_clock
 from ..types import Alert, Detection
 from .base import Mode, fmt_m, plural
@@ -21,7 +21,7 @@ class AssistMode(Mode):
     def evaluate(self, dets, width, height):
         p = self.params
         alerts: list[Alert] = []
-        obstacles = [d for d in dets if d.cls in OBSTACLE_CLASSES and d.distance_m is not None]
+        obstacles = [d for d in dets if is_obstacle(d.cls) and d.distance_m is not None]
 
         # Closest thing straight ahead gets priority: it is what you will walk into.
         ahead = sorted((d for d in obstacles if d.side == "ahead"), key=lambda d: d.distance_m)

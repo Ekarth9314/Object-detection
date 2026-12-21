@@ -81,6 +81,7 @@ main { padding: 20px 24px; max-width: 1400px; margin: 0 auto; }
 .btn.big { padding: 12px 22px; font-size: 16px; }
 .btn.on { border-color: var(--accent); color: var(--accent); }
 .toggle { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); padding: 0 6px; }
+.card .toggle { padding: 0; margin-bottom: 12px; font-size: 13px; }
 .zone-tools { display: inline-flex; gap: 8px; }
 
 .side { display: flex; flex-direction: column; gap: 12px; min-height: 0; }

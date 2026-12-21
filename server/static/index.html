@@ -71,6 +71,9 @@
             <label class="field">Model
               <select id="modelSel"></select>
             </label>
+            <label class="toggle" title="Uses a depth-estimation AI model for distances. Turn off to use object size instead (faster, less accurate).">
+              <input type="checkbox" id="depthToggle" checked> Depth model for distance
+            </label>
             <div id="modeParams"></div>
           </div>
 
@@ -128,7 +131,7 @@
   <dialog id="calDialog">
     <form method="dialog" class="cal">
       <h3>Calibrate distance</h3>
-      <p>Stand a reference object, fully visible, at a measured distance from the camera, then press Calibrate. A standing person (1.70 m tall) works well.</p>
+      <p>Put a reference object at a measured distance from the camera (a tape measure helps), then press Calibrate. A person works well. This corrects the distance scale for your camera.</p>
       <label class="field">Object <select id="calClass"></select></label>
       <label class="field">Its real height (m) <input type="number" id="calHeight" step="0.01" min="0.05"></label>
       <label class="field">Distance from camera (m) <input type="number" id="calDist" step="0.1" min="0.3" value="2"></label>

@@ -18,6 +18,7 @@ const state = {
   conf: store.get("conf", 0.35),
   params: store.get("params", {}),
   calibration: store.get("calibration", null),
+  useDepth: store.get("useDepth", true),
   ws: null,
   running: false,
   waiting: false,
@@ -82,14 +83,19 @@ function sendConfig() {
   const params = { ...state.params };
   state.ws.send(JSON.stringify({
     type: "config", mode: state.mode, confidence: Number(state.conf), model: state.model,
-    params, calibration: state.calibration,
+    params, calibration: state.calibration, use_depth: state.useDepth,
   }));
 }
 
 function onMessage(msg) {
   switch (msg.type) {
     case "hello":
-      setStatus("ok", `${msg.model} · ${msg.device.startsWith("cuda") ? "GPU" : "CPU"}`);
+      setStatus("ok", `${msg.model} · ${msg.device.startsWith("cuda") ? "GPU" : "CPU"} · ${msg.distance}`);
+      break;
+    case "description":
+      $("#describeBtn").disabled = false;
+      $("#summary").textContent = msg.text;
+      speak(msg.text, true);
       break;
     case "result":
       state.waiting = false;
@@ -99,9 +105,11 @@ function onMessage(msg) {
       break;
     case "calibrated":
       if (msg.ok) {
-        state.calibration = { focal_px: msg.focal_px, ref_width: msg.ref_width };
+        state.calibration = { focal_px: msg.focal_px, ref_width: msg.ref_width, depth_scale: msg.depth_scale };
         store.set("calibration", state.calibration);
-        $("#calMsg").textContent = `Calibrated: focal length ${msg.focal_px} px.`;
+        $("#calMsg").textContent = msg.depth_scale
+          ? `Calibrated: depth model corrected by ×${msg.depth_scale}.`
+          : `Calibrated: focal length ${msg.focal_px} px.`;
         speak("Calibration done.", true);
       } else {
         $("#calMsg").textContent = msg.error;
@@ -401,6 +409,12 @@ function bindControls() {
     if (e.key === "Escape" && state.drawing) { state.drawing = null; overlay.classList.remove("drawing"); redraw(); }
     if (e.key === "Enter" && state.drawing) finishZone();
   });
+  $("#depthToggle").checked = state.useDepth;
+  $("#depthToggle").onchange = (e) => {
+    state.useDepth = e.target.checked;
+    store.set("useDepth", state.useDepth);
+    sendConfig();
+  };
   $("#conf").oninput = (e) => {
     state.conf = Number(e.target.value);
     $("#confOut").textContent = state.conf.toFixed(2);
@@ -460,8 +474,16 @@ function finishZone() {
   redraw();
 }
 
+// Rich description: the server runs an open-vocabulary model (thousands of
+// object types) on the latest frame and replies with a "description" message.
 function describe() {
-  speak(state.last?.summary || "Start the camera first.", true);
+  if (!state.running || state.ws?.readyState !== WebSocket.OPEN) {
+    speak("Start the camera first.", true);
+    return;
+  }
+  $("#describeBtn").disabled = true;
+  setTimeout(() => ($("#describeBtn").disabled = false), 4000);
+  state.ws.send(JSON.stringify({ type: "describe" }));
 }
 
 function bindTabs() {
@@ -513,6 +535,7 @@ function bindImage() {
       al.innerHTML = "";
       res.alerts.forEach((a) => addFeed(al, a.level, a.message, ""));
       if (!res.alerts.length) addFeed(al, "info", res.summary, "");
+      if (res.description) addFeed(al, "info", res.description.text, "");
       $("#imgResult").hidden = false;
     } catch (e) {
       alert("Detection failed: " + e.message);

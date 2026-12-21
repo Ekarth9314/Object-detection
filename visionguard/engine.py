@@ -16,6 +16,8 @@ import numpy as np
 
 from .alerts import AlertManager
 from .config import DEFAULT_CONFIDENCE, DEFAULT_IMGSZ, DEFAULT_MODEL, KNOWN_HEIGHTS_M
+from .depth import DepthEstimator, box_depth
+from .describe import MIN_CONF, describe, filter_items
 from .geometry import Camera, bearing_to_side, is_truncated
 from .modes import MODES, Mode
 from .tracking import MotionTracker, time_to_collision
@@ -105,9 +107,21 @@ def precision_kwargs(fp16: bool) -> dict:
 class Session:
     """Per-user state wrapped around a shared Detector."""
 
-    def __init__(self, detector: Detector, mode: str = "assist", confidence: float = DEFAULT_CONFIDENCE):
+    def __init__(
+        self, detector: Detector, mode: str = "assist", confidence: float = DEFAULT_CONFIDENCE,
+        depth: DepthEstimator | None = None,
+    ):
         self.detector = detector
         self.confidence = confidence
+        self.depth = depth
+        self.depth_scale = 1.0  # set by calibration: true distance / model distance
+        self.last_depth: np.ndarray | None = None
+        self.last_frame: np.ndarray | None = None
+        self.depth_ms = 0.0
+        self.depth_every = 2
+        self._depth_cache: np.ndarray | None = None
+        self._depth_t = 0.0
+        self._frame_no = 0
         self.camera: Camera | None = None
         self.tracker = _new_bytetracker()
         self.motion = MotionTracker()
@@ -127,9 +141,32 @@ class Session:
             self.mode_name = name
             self.alerts.reset()
 
-    def calibrate(self, focal_px: float, ref_width: int) -> None:
+    def calibrate(self, focal_px: float, ref_width: int, depth_scale: float | None = None) -> None:
         self.camera = Camera(focal_px=focal_px, ref_width=ref_width)
+        if depth_scale:
+            self.depth_scale = depth_scale
         self.motion.reset()
+
+    def describe_scene(self, describer: Detector) -> dict:
+        """Open-vocabulary description of the most recent frame (on demand)."""
+        frame = self.last_frame
+        if frame is None:
+            return {"text": "Start the camera first.", "items": []}
+        res = describer.predict(frame, conf=MIN_CONF)
+        items = filter_items(describer.names, res.boxes.cpu().numpy(), frame.shape)
+        depth = self.depth.predict(frame) if self.depth is not None and items else None
+        cam = self.camera or Camera.from_fov(frame.shape[1])
+        text, items = describe(items, frame.shape[1], cam, depth, self.depth_scale)
+        for it in items:
+            it["box"] = [round(v, 1) for v in it["box"]]
+            it["conf"] = round(it["conf"], 2)
+        return {"text": text, "items": items}
+
+    def raw_depth(self, box) -> float | None:
+        """Uncalibrated depth-model distance inside a box from the last frame."""
+        if self.last_depth is None:
+            return None
+        return box_depth(self.last_depth, box)
 
     def reset(self) -> None:
         self.tracker = _new_bytetracker()
@@ -140,6 +177,7 @@ class Session:
     def process(self, frame_bgr: np.ndarray, t: float | None = None) -> FrameResult:
         t = time.monotonic() if t is None else t
         h, w = frame_bgr.shape[:2]
+        self.last_frame = frame_bgr
         if self.camera is None:
             self.camera = Camera.from_fov(w)
 
@@ -148,6 +186,23 @@ class Session:
         infer_ms = (time.perf_counter() - t0) * 1000
 
         boxes = res.boxes.cpu().numpy()
+        self.last_depth = None
+        if self.depth is not None and len(boxes):
+            # Depth is ~4x slower than detection, so refresh it every N frames and
+            # reuse the cached map in between (objects move little in 1/20 s).
+            self._frame_no += 1
+            cache_ok = (
+                self._depth_cache is not None
+                and self._depth_cache.shape[:2] == frame_bgr.shape[:2]
+                and self._frame_no % self.depth_every
+                and t - self._depth_t < 0.3
+            )
+            if not cache_ok:
+                t1 = time.perf_counter()
+                self._depth_cache = self.depth.predict(frame_bgr)
+                self._depth_t = t
+                self.depth_ms = (time.perf_counter() - t1) * 1000
+            self.last_depth = self._depth_cache
         track_ids: dict[int, int] = {}
         if len(boxes):
             tracks = self.tracker.update(boxes, frame_bgr)
@@ -164,16 +219,25 @@ class Session:
             d.side = bearing_to_side(d.bearing_deg)
             d.truncated = is_truncated(y1, y2, h)
 
-            real_h = KNOWN_HEIGHTS_M.get(cls)
-            if real_h:
+            # 1) Depth model: works for any class and for cut-off objects.
+            raw, reliable = None, False
+            if self.last_depth is not None:
+                dd = box_depth(self.last_depth, d.box)
+                if dd is not None:
+                    raw, reliable, d.distance_src = dd * self.depth_scale, True, "depth"
+            # 2) Fallback: pinhole model with a typical object height.
+            if raw is None and (real_h := KNOWN_HEIGHTS_M.get(cls)):
                 raw = self.camera.distance_m(real_h, y2 - y1, w)
-                if raw is not None and d.track_id is not None and not d.truncated:
-                    d.distance_m, d.speed_mps = self.motion.update(d.track_id, t, raw)
-                    d.ttc_s = time_to_collision(d.distance_m, d.speed_mps)
-                else:
-                    # A cut-off box looks shorter than it is, so the distance is an
-                    # over-estimate: the object is at most this far away.
-                    d.distance_m = raw
+                # A cut-off box looks shorter than it is, so its estimate is only an upper bound.
+                reliable, d.distance_src = not d.truncated, "size"
+
+            if raw is not None and reliable and d.track_id is not None:
+                d.distance_m, d.speed_mps = self.motion.update(d.track_id, t, raw)
+                d.ttc_s = time_to_collision(d.distance_m, d.speed_mps)
+            else:
+                d.distance_m = raw
+            if d.distance_src == "depth":
+                d.truncated = False  # depth is valid even for partly visible objects
             dets.append(d)
         self.motion.prune(t)
 
@@ -182,4 +246,5 @@ class Session:
         return FrameResult(
             detections=dets, alerts=alerts, width=w, height=h, inference_ms=infer_ms,
             mode=mode.name, summary=mode.summarize(dets),
+            extras={"depth_ms": round(self.depth_ms, 1) if self.last_depth is not None else None},
         )

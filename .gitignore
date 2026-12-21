@@ -17,3 +17,6 @@ models/*.onnx
 *.mp4
 *.webm
 .DS_Store
+
+# datasets downloaded by scripts/compare_models.py
+datasets/

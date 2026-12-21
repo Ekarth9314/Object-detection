@@ -15,6 +15,6 @@ jobs:
           python-version: "3.12"
       # Core logic (geometry, tracking, alerts, modes) has no heavy dependencies,
       # so CI runs fast without installing PyTorch.
-      - run: pip install pytest ruff
+      - run: pip install pytest ruff numpy
       - run: ruff check visionguard server tests scripts --select E,F,W,I --ignore E501
       - run: pytest -q

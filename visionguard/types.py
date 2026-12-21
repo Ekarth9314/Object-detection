@@ -17,6 +17,7 @@ class Detection:
     bearing_deg: float | None = None
     side: str | None = None  # left / ahead / right
     truncated: bool = False
+    distance_src: str | None = None  # "depth" (model) or "size" (known height)
     flagged: bool = False  # set by a mode when this object caused an alert
 
     @property
